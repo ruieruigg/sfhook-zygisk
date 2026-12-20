@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f3f6f9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f141a" media="(prefers-color-scheme: dark)">
+  <title>顺丰小哥录音</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="pullIndicator" class="pull-indicator">下拉刷新</div>
+  <main class="panel">
+    <header>
+      <h1>顺丰小哥录音</h1>
+      <span id="status" class="status">读取中</span>
+    </header>
+
+    <section class="info">
+      <div><span>模块版本</span><b id="version">-</b></div>
+      <div><span>设备 ID</span><code id="device">-</code></div>
+      <div><span>当前卡密</span><b id="card">-</b></div>
+      <div><span>剩余时间</span><b id="remain">-</b></div>
+    </section>
+
+    <section class="activate">
+      <div class="label-row">
+        <label for="cardInput">卡密</label>
+        <span id="message" class="message"></span>
+      </div>
+      <div class="input-row">
+        <input id="cardInput" type="text" autocomplete="off" placeholder="输入卡密">
+        <button id="activateBtn" type="button">激活</button>
+      </div>
+      <button id="unbindBtn" type="button" class="secondary">解绑当前设备</button>
+    </section>
+
+    <section class="toggle-row">
+      <label class="switch">
+        <input id="enabled" type="checkbox">
+        <span class="slider"></span>
+      </label>
+      <span>启用</span>
+      <div class="toggle-actions">
+        <button id="refreshBtn" type="button" class="secondary small">刷新状态</button>
+      </div>
+    </section>
+
+    <section class="toggle-row">
+      <label class="switch">
+        <input id="debugLog" type="checkbox">
+        <span class="slider"></span>
+      </label>
+      <span>调试日志</span>
+      <span id="logSize" class="log-size">0 B</span>
+      <div id="logActions" class="toggle-actions" style="display:none">
+        <button id="exportLogBtn" type="button" class="secondary small">导出日志</button>
+        <button id="clearLogBtn" type="button" class="secondary small">清空</button>
+      </div>
+    </section>
+
+    <section class="notice">
+      <div id="notice">-</div>
+    </section>
+
+    <section class="update-box">
+      <div class="update-row">
+        <button id="updateBtn" type="button" class="secondary small">检查更新</button>
+        <span id="updateMsg" class="message update-msg"></span>
+      </div>
+      <div id="updateProgress" class="progress" style="display:none"><div id="updateBar" class="progress-bar"></div></div>
+      <div id="updateLog" class="notice update-log" style="display:none"></div>
+    </section>
+
+  </main>
+  <div id="toast" class="toast"></div>
+  <script src="token.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
