@@ -17,8 +17,8 @@
 
 | 模式 | 实现 | 说明 |
 | --- | --- | --- |
-| Hook 模式 | 进程内 LSPlant Hook：伪装机型属性，将录音源强制为 VOICE_CALL | 兼容 Android 13 及以下，Android 16+ 已修复支持 |
-| 中继模式 | 系统级 AudioPolicy 采集（48kHz 混音后注入录音端），应用侧仅 JNI 层伪装录音校验属性 | 可与系统通话录音共存，不占用微信等普通录音通道 |
+| Hook 模式 | 进程内 LSPlant Hook：伪装机型属性，将录音源强制为 VOICE_CALL | 理论支持 Android 10–17 |
+| 中继模式 | 系统级 AudioPolicy 采集（48kHz 混音后注入录音端），应用侧仅 JNI 层伪装录音校验属性 | 理论支持 Android 14+；可与系统通话录音共存，不占用微信等普通录音通道 |
 
 SDK 34+ 默认中继模式，SDK 33 及以下默认 Hook 模式；可在 WebUI 手动切换。
 
