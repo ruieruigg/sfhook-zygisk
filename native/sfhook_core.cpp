@@ -28,6 +28,10 @@
 #ifndef SFHOOK_WEBUI_MD5
 #define SFHOOK_WEBUI_MD5 ""
 #endif
+
+#ifndef SFHOOK_RELAY_MD5
+#define SFHOOK_RELAY_MD5 ""
+#endif
 #ifndef SFHOOK_BRIDGE_MD5
 #define SFHOOK_BRIDGE_MD5 ""
 #endif
@@ -336,17 +340,13 @@ static bool security_ok(void) {
     return true;
 }
 
-static bool receipt_check(void) {
+static bool receipt_check_path(const char *path) {
     char val[PROP_VALUE_MAX];
     memset(val, 0, sizeof(val));
     __system_property_get("persist.sfhook.enabled", val);
     if (val[0] == 0 || val[0] == '0') {
         return false;
     }
-    char dir[1024];
-    if (!find_self_dir(dir, sizeof(dir))) return false;
-    char path[1200];
-    snprintf(path, sizeof(path), "%s/libsfhook.receipt", dir);
     char text[4096];
     if (!read_text_file(path, text, sizeof(text))) {
         LOGE("receipt read failed: %s", path);
@@ -436,6 +436,25 @@ static bool receipt_check(void) {
     return true;
 }
 
+static bool receipt_check(void) {
+    char dir[1024];
+    if (!find_self_dir(dir, sizeof(dir))) return false;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/libsfhook.receipt", dir);
+    return receipt_check_path(path);
+}
+
+static bool relay_receipt_check(void) {
+    if (access("/data/adb/sfhook/license.receipt", R_OK) == 0) {
+        return receipt_check_path("/data/adb/sfhook/license.receipt");
+    }
+    char dir[1024];
+    if (!find_self_dir(dir, sizeof(dir))) return false;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/libsfhook.receipt", dir);
+    return receipt_check_path(path);
+}
+
 static bool decrypt_with_md5(const char *path, const char *expected, unsigned char **out, size_t *out_len) {
     unsigned char *buf = nullptr;
     size_t len = 0;
@@ -466,6 +485,16 @@ extern "C" bool sfhook_decrypt_webui(const char *path, unsigned char **out, size
     return decrypt_with_md5(path, SFHOOK_WEBUI_MD5, out, out_len);
 }
 
+extern "C" bool sfhook_decrypt_relay(const char *path, unsigned char **out, size_t *out_len) {
+    return decrypt_with_md5(path, SFHOOK_RELAY_MD5, out, out_len);
+}
+
+extern "C" int sfhook_relay_guard(void) {
+    if (!security_ok()) return 0;
+    if (!relay_receipt_check()) return 0;
+    return 0x5A3C;
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_xhr_sfhook_boot_WebUiBootstrap_nativeDecrypt(JNIEnv *env, jclass, jstring jpath) {
     if (env == nullptr || jpath == nullptr) return nullptr;
@@ -480,6 +509,27 @@ Java_com_xhr_sfhook_boot_WebUiBootstrap_nativeDecrypt(JNIEnv *env, jclass, jstri
     if (arr != nullptr) env->SetByteArrayRegion(arr, 0, (jsize) len, (const jbyte *) buf);
     free(buf);
     return arr;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_xhr_sfhook_boot_RelayBootstrap_nativeDecryptRelay(JNIEnv *env, jclass, jstring jpath) {
+    if (env == nullptr || jpath == nullptr) return nullptr;
+    const char *path = env->GetStringUTFChars(jpath, nullptr);
+    if (path == nullptr) return nullptr;
+    unsigned char *buf = nullptr;
+    size_t len = 0;
+    bool ok = sfhook_decrypt_relay(path, &buf, &len);
+    env->ReleaseStringUTFChars(jpath, path);
+    if (!ok || !buf || len == 0) return nullptr;
+    jbyteArray arr = env->NewByteArray((jsize) len);
+    if (arr != nullptr) env->SetByteArrayRegion(arr, 0, (jsize) len, (const jbyte *) buf);
+    free(buf);
+    return arr;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xhr_sfhook_boot_RelayBootstrap_nativeRelayGuard(JNIEnv *, jclass) {
+    return sfhook_relay_guard();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

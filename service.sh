@@ -48,6 +48,8 @@ start_webui() {
 }
 
 start_webui
+sleep 1
+sh "$MODDIR/relay_ctl.sh"
 
 start_call_monitor() {
   if [ -f "$MODDIR/callmon.pid" ]; then
@@ -58,13 +60,24 @@ start_call_monitor() {
 }
 webui_pid=$(cat "$MODDIR/webui.pid" 2>/dev/null)
 if [ -n "$webui_pid" ] && kill -0 "$webui_pid" 2>/dev/null; then
-  if [ "$(getprop persist.sfhook.enabled)" = "0" ]; then
-    set_module_status "[√模块已载入][×停用]"
+  MODE=$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -n 1)
+  SDK=$(getprop ro.build.version.sdk 2>/dev/null)
+  if [ -n "$SDK" ] && [ "$SDK" -le 33 ] 2>/dev/null; then
+    [ -n "$MODE" ] || MODE=hook
   else
-    set_module_status "[√模块已载入][√启用]"
+    [ -n "$MODE" ] || MODE=relay
+  fi
+  if [ "$(getprop persist.sfhook.licensed)" = "1" ] && [ "$(getprop persist.sfhook.enabled)" = "1" ]; then
+    if [ "$MODE" = "hook" ]; then
+      set_module_status "[Hook模式]"
+    else
+      set_module_status "[中继模式]"
+    fi
+  else
+    set_module_status "[未启用]"
   fi
 else
-  set_module_status "[×模块载入失败]"
+  set_module_status "[未启用]"
 fi
 
 pm grant "$PKG" android.permission.RECORD_AUDIO >/dev/null 2>&1

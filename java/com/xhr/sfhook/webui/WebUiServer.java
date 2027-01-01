@@ -7,6 +7,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -32,6 +33,7 @@ import java.util.zip.ZipFile;
 import android.os.Build;
 
 import org.json.JSONObject;
+import org.xmlpull.v1.XmlPullParser;
 
 public final class WebUiServer {
     private static final int PORT = 8787;
@@ -78,9 +80,11 @@ public final class WebUiServer {
     private static final long LOG_MAX_BYTES = 4L * 1024L * 1024L;
     private static Thread logThread;
     private static Process logcatProc;
-    private static final String[] LOG_TAGS = {"SfHook", "SfHookZygisk", "SfHookCore", "SfHookLsplant"};
+    private static final String[] LOG_TAGS = {"SfHook", "SfHookZygisk", "SfHookCore", "SfHookLsplant", "SfMicRelay", "RelayBootstrap"};
     private static final String UPDATE_MANIFEST_URL =
         "https://gitee.com/xhr-git/release/raw/sfhook-zygisk/update.json";
+    private static final String UPDATE_MANIFEST_MIRROR_URL =
+        "https://raw.gitcode.com/xuhairui/release-repo/raw/sfhook-zygisk/update.json";
     private static final long UPDATE_MAX_BYTES = 64L * 1024L * 1024L;
     private static volatile boolean updating = false;
     private static volatile String updateStage = "";
@@ -150,6 +154,24 @@ public final class WebUiServer {
                 }
                 if (!config.has("debug_log")) {
                     config.put("debug_log", false);
+                    changed = true;
+                }
+                if (!config.has("mode")) {
+                    config.put("mode", defaultMode());
+                    changed = true;
+                }
+                if (!config.has("mode_user_set")) {
+                    config.put("mode_user_set", false);
+                    changed = true;
+                }
+                if (!config.optBoolean("mode_user_set", false) && Build.VERSION.SDK_INT <= 33) {
+                    if (!"hook".equals(config.optString("mode", "hook"))) {
+                        config.put("mode", "hook");
+                        changed = true;
+                    }
+                }
+                if (!config.has("inject_sources")) {
+                    config.put("inject_sources", "4");
                     changed = true;
                 }
                 if (changed) {
@@ -251,12 +273,49 @@ public final class WebUiServer {
         } catch (Throwable ignored) {}
     }
 
+    private static String defaultMode() {
+        return Build.VERSION.SDK_INT <= 33 ? "hook" : "relay";
+    }
+
+    private static String getMode() {
+        synchronized (LICENSE_LOCK) {
+            String m = config.optString("mode", defaultMode());
+            return "hook".equals(m) ? "hook" : "relay";
+        }
+    }
+
+    private static String getInjectSources() {
+        synchronized (LICENSE_LOCK) {
+            return config.optString("inject_sources", "4");
+        }
+    }
+
+    private static boolean validSources(String sources) {
+        if (sources == null || sources.trim().isEmpty()) return false;
+        String[] parts = sources.split(",");
+        for (String part : parts) {
+            part = part.trim();
+            if (part.isEmpty()) continue;
+            try {
+                int v = Integer.parseInt(part);
+                if (v < 0 || v > 10) return false;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static void updateModuleStatus(boolean enabled) {
         try {
             File prop = new File(moduleDir, "module.prop");
             String text = readText(prop);
             if (text == null || text.isEmpty()) return;
-            String status = "[√模块已载入][" + (enabled ? "√启用" : "×停用") + "]";
+            String mode = getMode();
+            String status;
+            if (!enabled || !isLicensed()) status = "[未启用]";
+            else if ("hook".equals(mode)) status = "[Hook模式]";
+            else status = "[中继模式]";
             StringBuilder out = new StringBuilder();
             String[] lines = text.replace("\r\n", "\n").split("\n");
             for (String line : lines) {
@@ -775,6 +834,7 @@ public final class WebUiServer {
         try { new File(receiptFile).delete(); } catch (Throwable ignored) {}
         applyProps();
         forceStopTarget();
+        runRelayCtl();
     }
 
     private static JSONObject statusJson() {
@@ -794,6 +854,8 @@ public final class WebUiServer {
                 out.put("device_id", deviceId());
                 out.put("enabled", isEnabled());
                 out.put("debug_log", isDebugLog());
+                out.put("mode", getMode());
+                out.put("inject_sources", getInjectSources());
                 out.put("log_size", logSize());
                 out.put("network_error", networkError);
                 if (networkError && !licensed) out.put("message", "网络异常，等待恢复");
@@ -850,9 +912,11 @@ public final class WebUiServer {
                         mac = deviceId();
                     }
                     try {
+                        boolean wasLicensed = isLicensed();
                         String resp = cardActivate(card, mac);
                         if (isOk(resp)) {
                             saveLicense(card, mac, resp);
+                            if (!wasLicensed) runRelayCtl();
                             retryDelay = 55000L;
                             sleepQuietly(55000L);
                         } else if (isTooFrequent(resp)) {
@@ -865,7 +929,12 @@ public final class WebUiServer {
                             if (!networkError) {
                                 networkError = true;
                                 if (failSince == 0L) failSince = System.currentTimeMillis();
-                                applyProps();
+                            }
+                            boolean beforeApply = isLicensed();
+                            applyProps();
+                            if (beforeApply && !isLicensed()) {
+                                forceStopTarget();
+                                runRelayCtl();
                             }
                             retryDelay = Math.min(300000L, retryDelay * 2L);
                             sleepQuietly(retryDelay + (long) (Math.random() * 5000L));
@@ -880,7 +949,12 @@ public final class WebUiServer {
                         if (!networkError) {
                             networkError = true;
                             if (failSince == 0L) failSince = System.currentTimeMillis();
-                            applyProps();
+                        }
+                        boolean beforeApply = isLicensed();
+                        applyProps();
+                        if (beforeApply && !isLicensed()) {
+                            forceStopTarget();
+                            runRelayCtl();
                         }
                         retryDelay = Math.min(300000L, retryDelay * 2L);
                         sleepQuietly(retryDelay + (long) (Math.random() * 5000L));
@@ -1003,6 +1077,12 @@ public final class WebUiServer {
                 handleUpdateProgress(out);
             } else if ("/api/update/reboot".equals(path) && "POST".equals(method)) {
                 handleReboot(out);
+            } else if ("/api/sgs/status".equals(path) && "GET".equals(method)) {
+                handleSgsStatus(out);
+            } else if ("/api/sgs/progress".equals(path) && "GET".equals(method)) {
+                handleSgsProgress(out);
+            } else if ("/api/sgs/update".equals(path) && "POST".equals(method)) {
+                handleSgsUpdate(out);
             } else if ("/api/log/export".equals(path) && "GET".equals(method)) {
                 handleLogExport(out);
             } else if ("/api/log/clear".equals(path) && "POST".equals(method)) {
@@ -1077,6 +1157,7 @@ public final class WebUiServer {
             }
             if (isOk(resp)) {
                 saveLicense(card, mac, resp);
+                runRelayCtl();
                 JSONObject result = statusJson();
                 result.put("ok", true);
                 send(out, 200, "application/json", result.toString(), true);
@@ -1132,6 +1213,22 @@ public final class WebUiServer {
         }
     }
 
+    private static void runRelayCtl() {
+        try {
+            File ctl = new File(moduleDir, "relay_ctl.sh");
+            if (!ctl.isFile()) return;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", ctl.getAbsolutePath()});
+                        p.waitFor();
+                    } catch (Throwable ignored) {}
+                }
+            }, "sfhook-relay-ctl").start();
+        } catch (Throwable ignored) {}
+    }
+
     private static void handleConfig(OutputStream out, String body) {
         try {
             JSONObject req = new JSONObject(body == null || body.isEmpty() ? "{}" : body);
@@ -1142,16 +1239,28 @@ public final class WebUiServer {
                 return;
             }
             boolean oldEnabled = isEnabled();
+            String oldMode = getMode();
+            String oldSources = getInjectSources();
+            String newMode = req.optString("mode", getMode());
+            if (!"hook".equals(newMode) && !"relay".equals(newMode)) newMode = "relay";
+            String newSources = req.optString("inject_sources", getInjectSources());
+            if (!validSources(newSources)) newSources = "4";
             synchronized (LICENSE_LOCK) {
                 config.put("enabled", enabled);
                 if (req.has("debug_log")) {
                     config.put("debug_log", req.optBoolean("debug_log", false));
                 }
+                if (req.has("mode")) {
+                    config.put("mode", newMode);
+                    config.put("mode_user_set", true);
+                }
+                if (req.has("inject_sources")) config.put("inject_sources", newSources);
                 writeJson(configFile, config);
             }
             applyProps();
             syncLogCapture();
-            if (oldEnabled != isEnabled()) {
+            runRelayCtl();
+            if (oldEnabled != isEnabled() || !oldMode.equals(getMode()) || !oldSources.equals(getInjectSources())) {
                 forceStopTarget();
             }
             send(out, 200, "application/json", statusJson().toString(), true);
@@ -1221,14 +1330,6 @@ public final class WebUiServer {
         } catch (Throwable ignored) {
             return 0;
         }
-    }
-
-    private static String updateManifestUrl() {
-        synchronized (LICENSE_LOCK) {
-            String u = config.optString("update_url", "").trim();
-            if (!u.isEmpty()) return u;
-        }
-        return UPDATE_MANIFEST_URL;
     }
 
     private static boolean updateUrlAllowed(String url) {
@@ -1318,9 +1419,25 @@ public final class WebUiServer {
     }
 
     private static JSONObject fetchUpdateManifest() throws Exception {
-        String url = updateManifestUrl();
-        byte[] data = httpGetBytes(url, 256L * 1024L);
-        return new JSONObject(new String(data, StandardCharsets.UTF_8));
+        List<String> urls = new ArrayList<String>();
+        synchronized (LICENSE_LOCK) {
+            String u = config.optString("update_url", "").trim();
+            if (!u.isEmpty()) urls.add(u);
+        }
+        if (urls.isEmpty()) {
+            urls.add(UPDATE_MANIFEST_URL);
+            urls.add(UPDATE_MANIFEST_MIRROR_URL);
+        }
+        Exception last = null;
+        for (String url : urls) {
+            try {
+                byte[] data = httpGetBytes(url, 256L * 1024L);
+                return new JSONObject(new String(data, StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        throw last != null ? last : new IOException("更新清单地址为空");
     }
 
     private static JSONObject updateCheckJson(JSONObject manifest) throws Exception {
@@ -1337,6 +1454,836 @@ public final class WebUiServer {
         out.put("download_url", manifest.optString("zip", ""));
         out.put("sha256", manifest.optString("sha256", ""));
         return out;
+    }
+
+    private static final Object SGS_UPDATE_LOCK = new Object();
+    private static boolean sgsUpdating = false;
+    private static String sgsStage = "";
+    private static String sgsMessage = "";
+    private static long sgsDone = 0;
+    private static long sgsTotal = 0;
+    private static JSONObject sgsResult = null;
+    private static File sgsCacheFile() { return new File(dataDir, "sgs-update.json"); }
+
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(s.trim()); } catch (Throwable ignored) { return def; }
+    }
+
+    private static int packageVersionCode(String dump) {
+        Matcher m = Pattern.compile("versionCode=(\\d+)").matcher(dump == null ? "" : dump);
+        return m.find() ? parseIntSafe(m.group(1), 0) : 0;
+    }
+
+    private static String packageVersionName(String dump) {
+        Matcher m = Pattern.compile("versionName=([^\\s]+)").matcher(dump == null ? "" : dump);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static int activeSgsVersionCode() {
+        String out = runCommandCapture(new String[]{"/system/bin/pm", "list", "packages", "--show-versioncode", "com.sgs.next"});
+        Matcher m = Pattern.compile("versionCode:(\\d+)").matcher(out);
+        if (m.find()) return parseIntSafe(m.group(1), 0);
+        String dump = runCommandCapture(new String[]{"/system/bin/dumpsys", "package", "com.sgs.next"});
+        return packageVersionCode(dump);
+    }
+
+    private static JSONObject parseLastSgsUpdate(String logs) {
+        String marker = "version check response=";
+        int idx = logs.lastIndexOf(marker);
+        if (idx < 0) return null;
+        int start = idx + marker.length();
+        int end = logs.indexOf('\n', start);
+        if (end < 0) end = logs.length();
+        String line = logs.substring(start, end).trim();
+        if (line.endsWith("\r")) line = line.substring(0, line.length() - 1);
+        while (line.endsWith("]")) line = line.substring(0, line.length() - 1).trim();
+        try {
+            JSONObject root = new JSONObject(line);
+            JSONObject obj = root.optJSONObject("object");
+            return obj != null ? obj : root;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isAllowedSgsUrl(String url) {
+        try {
+            java.net.URI u = new java.net.URI(url);
+            if (!"https".equalsIgnoreCase(u.getScheme())) return false;
+            if (u.getUserInfo() != null) return false;
+            String host = u.getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(Locale.US);
+            return host.equals("gsp-prod-1252000277.file.myqcloud.com")
+                || host.endsWith(".myqcloud.com")
+                || host.endsWith(".sf-express.com");
+        } catch (Throwable ignored) { return false; }
+    }
+
+    private static boolean validSgsInfo(JSONObject info) {
+        if (info == null) return false;
+        if (!"com.sgs.next".equals(info.optString("packageName", ""))) return false;
+        int code = parseIntSafe(info.optString("versionCode", "0"), 0);
+        if (code <= 0) return false;
+        String url = info.optString("package64Url", info.optString("packageUrl", ""));
+        if (!isAllowedSgsUrl(url)) return false;
+        String md5 = info.optString("package64Md5", info.optString("md5", ""));
+        if (!md5.matches("(?i)[0-9a-f]{32}")) return false;
+        return true;
+    }
+
+    private static File sgsRebootPendingFile() {
+        return new File(dataDir, "sgs-reboot-pending.json");
+    }
+
+    private static String currentBootId() {
+        String id = readFileText(new File("/proc/sys/kernel/random/boot_id")).trim();
+        return id;
+    }
+
+    private static JSONObject readSgsRebootPending() {
+        File f = sgsRebootPendingFile();
+        if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return null;
+        JSONObject o = readJson(f.getAbsolutePath());
+        if (o == null) return null;
+        String boot = o.optString("bootId", "");
+        if (boot.isEmpty() || !boot.equals(currentBootId())) {
+            try { f.delete(); } catch (Throwable ignored) {}
+            return null;
+        }
+        return o;
+    }
+
+    private static void writeSgsRebootPending(int code, String name) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("versionCode", code);
+            o.put("versionName", name);
+            o.put("bootId", currentBootId());
+            writeJson(sgsRebootPendingFile().getAbsolutePath(), o);
+        } catch (Throwable ignored) {}
+    }
+
+    private static JSONObject readSgsCachedInfo() {
+        File appCache = new File("/data/user/0/com.sgs.next/files/sgs-update.json");
+        if (appCache.isFile() && appCache.length() > 0 && appCache.length() <= 512 * 1024) {
+            try {
+                FileInputStream in = new FileInputStream(appCache);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                try {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                } finally {
+                    in.close();
+                }
+                JSONObject info = parseLastSgsUpdate(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                if (validSgsInfo(info)) return info;
+            } catch (Throwable ignored) {}
+        }
+        File f = sgsCacheFile();
+        if (f.isFile() && f.length() > 0 && f.length() <= 512 * 1024) {
+            try {
+                FileInputStream in = new FileInputStream(f);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                try {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                } finally {
+                    in.close();
+                }
+                JSONObject info = parseLastSgsUpdate(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                if (validSgsInfo(info)) return info;
+            } catch (Throwable ignored) {}
+        }
+        try {
+            String logs = runCommandCapture(new String[]{"/system/bin/logcat", "-d", "-s", "Tag.AppUpdater"});
+            JSONObject info = parseLastSgsUpdate(logs);
+            return validSgsInfo(info) ? info : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void downloadSgsFileWithMd5(String urlStr, File dest, long maxBytes, String[] outMd5) throws Exception {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        FileOutputStream fos = null;
+        try {
+            String curUrl = urlStr;
+            for (int redirects = 0; redirects <= 2; redirects++) {
+                if (!isAllowedSgsUrl(curUrl)) throw new IOException("URL 不允许: " + curUrl);
+                URL url = new URL(curUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(120000);
+                conn.setInstanceFollowRedirects(false);
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
+                    conn = null;
+                    if (loc == null || loc.isEmpty()) throw new IOException("重定向缺少 Location");
+                    if (loc.startsWith("/")) {
+                        URL base = new URL(curUrl);
+                        curUrl = base.getProtocol() + "://" + base.getHost() + loc;
+                    } else {
+                        curUrl = loc;
+                    }
+                    continue;
+                }
+                if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+                break;
+            }
+            if (conn == null) throw new IOException("重定向过多");
+            long len = conn.getContentLengthLong();
+            synchronized (SGS_UPDATE_LOCK) { sgsTotal = len > 0 ? len : 0; sgsDone = 0; }
+            in = conn.getInputStream();
+            fos = new FileOutputStream(dest);
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] buf = new byte[65536];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IOException("APK 超过大小限制");
+                fos.write(buf, 0, n);
+                md.update(buf, 0, n);
+                synchronized (SGS_UPDATE_LOCK) { sgsDone = total; }
+            }
+            fos.flush();
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format(Locale.US, "%02x", b & 0xff));
+            outMd5[0] = sb.toString();
+        } finally {
+            try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
+            try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static JSONObject sgsStatusJson() throws Exception {
+        String dump = runCommandCapture(new String[]{"/system/bin/dumpsys", "package", "com.sgs.next"});
+        int curCode = packageVersionCode(dump);
+        String curName = packageVersionName(dump);
+        JSONObject info = readSgsCachedInfo();
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("current_version", curName);
+        o.put("current_version_code", curCode);
+        File cf = sgsCacheFile();
+        o.put("has_cache", info != null);
+        o.put("cached_at", cf.isFile() ? cf.lastModified() : 0L);
+        JSONObject pending = readSgsRebootPending();
+        o.put("reboot_required", pending != null);
+        if (pending != null) {
+            o.put("reboot_version", pending.optString("versionName", ""));
+            o.put("reboot_version_code", pending.optInt("versionCode", 0));
+        }
+        if (info != null) {
+            int latestCode = parseIntSafe(info.optString("versionCode", "0"), 0);
+            o.put("latest_version", info.optString("versionName", ""));
+            o.put("latest_version_code", latestCode);
+            o.put("release_desc", info.optString("releaseDesc", ""));
+            o.put("has_update", latestCode > curCode);
+        } else {
+            o.put("has_update", false);
+        }
+        return o;
+    }
+
+    private static void handleSgsStatus(OutputStream out) {
+        try {
+            send(out, 200, "application/json", sgsStatusJson().toString(), true);
+        } catch (Throwable e) {
+            try {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":" + JSONObject.quote("读取小哥更新信息失败: " + e.getMessage()) + "}", true);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void handleSgsProgress(OutputStream out) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            String stage;
+            String message;
+            boolean active;
+            long done;
+            long total;
+            JSONObject result;
+            synchronized (SGS_UPDATE_LOCK) {
+                stage = sgsStage;
+                message = sgsMessage;
+                active = sgsUpdating;
+                done = sgsDone;
+                total = sgsTotal;
+                result = sgsResult;
+            }
+            long pct = 0;
+            if ("download".equals(stage)) {
+                if (total > 0) pct = Math.min(80L, done * 80L / total);
+            } else if ("verify".equals(stage)) {
+                pct = 85;
+            } else if ("install".equals(stage)) {
+                pct = 92;
+            } else if ("priv".equals(stage)) {
+                pct = 96;
+            } else if ("done".equals(stage)) {
+                pct = 100;
+            }
+            o.put("active", active);
+            o.put("stage", stage == null ? "" : stage);
+            o.put("message", message == null ? "" : message);
+            o.put("percent", pct);
+            o.put("downloaded", done);
+            o.put("total", total);
+            if (result != null) o.put("result", result);
+            send(out, 200, "application/json", o.toString(), true);
+        } catch (Throwable e) {
+            try {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":" + JSONObject.quote(String.valueOf(e)) + "}", true);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String readFileText(File f) {
+        if (!f.isFile() || f.length() <= 0 || f.length() > 512 * 1024) return "";
+        try {
+            FileInputStream in = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            } finally { in.close(); }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) { return ""; }
+    }
+
+    private static void copyFileRaw(File src, File dst) throws Exception {
+        FileInputStream in = new FileInputStream(src);
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            try { out.getFD().sync(); } catch (Throwable ignored) {}
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static File backupDir() {
+        File d = new File("/data/adb/modules/sfhook_zygisk/backup");
+        try { d.mkdirs(); } catch (Throwable ignored) {}
+        return d;
+    }
+
+    private static File backupFileFor(File f) {
+        return new File(backupDir(), f.getName() + ".bak");
+    }
+
+    private static void backupFile(File f) throws Exception {
+        if (!f.isFile() || f.length() <= 0) return;
+        File bak = backupFileFor(f);
+        File tmp = new File(bak.getAbsolutePath() + ".tmp");
+        copyFileRaw(f, tmp);
+        if (tmp.length() != f.length() || tmp.length() <= 0) {
+            try { tmp.delete(); } catch (Throwable ignored) {}
+            throw new Exception("备份文件大小校验失败: " + f.getName());
+        }
+        runCommandCapture(new String[]{"/system/bin/chmod", "644", tmp.getAbsolutePath()});
+        runCommandCapture(new String[]{"/system/bin/mv", "-f", tmp.getAbsolutePath(), bak.getAbsolutePath()});
+        if (!bak.isFile() || bak.length() != f.length()) throw new Exception("备份原子替换失败: " + f.getName());
+    }
+
+    private static void restoreBackup(File f) throws Exception {
+        File bak = backupFileFor(f);
+        if (!bak.isFile() || bak.length() <= 0) return;
+        if (f.getName().endsWith(".xml")) {
+            validateXml(readFileText(bak), "permissions", null);
+        }
+        File tmp = new File(f.getAbsolutePath() + ".restore");
+        copyFileRaw(bak, tmp);
+        if (tmp.length() != bak.length() || tmp.length() <= 0) {
+            try { tmp.delete(); } catch (Throwable ignored) {}
+            throw new Exception("恢复文件大小校验失败: " + f.getName());
+        }
+        runCommandCapture(new String[]{"/system/bin/chmod", "644", tmp.getAbsolutePath()});
+        runCommandCapture(new String[]{"/system/bin/mv", "-f", tmp.getAbsolutePath(), f.getAbsolutePath()});
+    }
+
+    private static void writeXmlAtomic(File target, String content) throws Exception {
+        if (!content.contains("com.sgs.next") || !content.trim().endsWith(">")) {
+            throw new Exception("XML 内容校验失败: " + target.getName());
+        }
+        File tmp = new File(target.getAbsolutePath() + ".new");
+        FileOutputStream fos = new FileOutputStream(tmp);
+        try {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            try { fos.getFD().sync(); } catch (Throwable ignored) {}
+        } finally { fos.close(); }
+        runCommandCapture(new String[]{"/system/bin/chmod", "644", tmp.getAbsolutePath()});
+        runCommandCapture(new String[]{"/system/bin/mv", "-f", tmp.getAbsolutePath(), target.getAbsolutePath()});
+    }
+
+    private static final class SgsApkInfo {
+        String packageName = "";
+        int versionCode = 0;
+        int versionCodeMajor = 0;
+        ArrayList<String> permissions = new ArrayList<String>();
+    }
+
+    private static int axmU16(byte[] d, int o) {
+        return (d[o] & 0xff) | ((d[o + 1] & 0xff) << 8);
+    }
+
+    private static int axmU32(byte[] d, int o) {
+        return (d[o] & 0xff) | ((d[o + 1] & 0xff) << 8)
+            | ((d[o + 2] & 0xff) << 16) | ((d[o + 3] & 0xff) << 24);
+    }
+
+    private static String[] axmParseStringPool(byte[] d, int off) {
+        int count = axmU32(d, off + 8);
+        if (count < 0 || count > 200000) return new String[0];
+        if (off + 28 + count * 4 > d.length) return new String[0];
+        int flags = axmU32(d, off + 16);
+        int stringsStart = off + axmU32(d, off + 20);
+        String[] out = new String[count];
+        boolean utf8 = (flags & 0x100) != 0;
+        for (int i = 0; i < count; i++) {
+            int so = off + 28 + i * 4;
+            if (so + 4 > d.length) break;
+            int p = stringsStart + axmU32(d, so);
+            try {
+                int len;
+                if (utf8) {
+                    int b = d[p++] & 0xff;
+                    if ((b & 0x80) != 0) {
+                        len = ((b & 0x7f) << 8) | (d[p++] & 0xff);
+                    }
+                    int b2 = d[p++] & 0xff;
+                    if ((b2 & 0x80) != 0) {
+                        len = ((b2 & 0x7f) << 8) | (d[p++] & 0xff);
+                    } else len = b2;
+                    out[i] = new String(d, p, len, StandardCharsets.UTF_8);
+                } else {
+                    int u = axmU16(d, p); p += 2;
+                    if ((u & 0x8000) != 0) {
+                        len = ((u & 0x7fff) << 16) | axmU16(d, p); p += 2;
+                    } else len = u;
+                    out[i] = new String(d, p, len * 2, StandardCharsets.UTF_16LE);
+                }
+            } catch (Throwable ignored) { out[i] = ""; }
+        }
+        return out;
+    }
+
+    private static SgsApkInfo parseSgsApkManifest(File apk) throws Exception {
+        ZipFile zf = new ZipFile(apk);
+        byte[] d;
+        try {
+            ZipEntry e = zf.getEntry("AndroidManifest.xml");
+            if (e == null) throw new Exception("APK 缺少 AndroidManifest.xml");
+            InputStream in = zf.getInputStream(e);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[8192];
+                int n;
+                long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > 16L * 1024L * 1024L) throw new Exception("AndroidManifest 过大");
+                    bos.write(buf, 0, n);
+                }
+            } finally { in.close(); }
+            d = bos.toByteArray();
+        } finally { zf.close(); }
+        if (d.length < 8 || axmU16(d, 0) != 0x0003) throw new Exception("AndroidManifest 不是二进制 XML");
+        SgsApkInfo info = new SgsApkInfo();
+        String[] strings = new String[0];
+        int off = 8;
+        while (off + 8 <= d.length) {
+            int type = axmU16(d, off);
+            int hdr = axmU16(d, off + 2);
+            int size = axmU32(d, off + 4);
+            if (size < 8 || off + size > d.length) break;
+            if (type == 0x0001) {
+                strings = axmParseStringPool(d, off);
+            } else if (type == 0x0102) {
+                int nameIdx = axmU32(d, off + 20);
+                String elem = nameIdx < strings.length ? strings[nameIdx] : "";
+                int attrStart = axmU16(d, off + 24);
+                int attrSize = axmU16(d, off + 26);
+                int attrCount = axmU16(d, off + 28);
+                if (attrCount > 4096 || attrSize < 20) { off += size; continue; }
+                int base = off + 16 + attrStart;
+                for (int i = 0; i < attrCount; i++) {
+                    int a = base + i * attrSize;
+                    if (a + 20 > off + size) break;
+                    int nameString = axmU32(d, a + 4);
+                    int raw = axmU32(d, a + 8);
+                    int dataType = d[a + 15] & 0xff;
+                    int data = axmU32(d, a + 16);
+                    String aname = nameString < strings.length ? strings[nameString] : "";
+                    String val = null;
+                    if (raw >= 0 && raw < strings.length) val = strings[raw];
+                    else if (dataType == 0x03 && data >= 0 && data < strings.length) val = strings[data];
+                    if ("manifest".equals(elem)) {
+                        if ("package".equals(aname) && val != null) info.packageName = val;
+                        else if ("versionCode".equals(aname) && (dataType == 0x10 || dataType == 0x11)) info.versionCode = data;
+                        else if ("versionCodeMajor".equals(aname) && (dataType == 0x10 || dataType == 0x11)) info.versionCodeMajor = data;
+                    } else if ("uses-permission".equals(elem) || "uses-permission-sdk-23".equals(elem)) {
+                        if ("name".equals(aname) && val != null && val.matches("[A-Za-z0-9_.]+")
+                                && !info.permissions.contains(val)) {
+                            info.permissions.add(val);
+                        }
+                    }
+                }
+            }
+            off += size;
+        }
+        return info;
+    }
+
+    private static void validateXml(String xml, String expectedRoot, ArrayList<String> requiredPerms) throws Exception {
+        XmlPullParser p = android.util.Xml.newPullParser();
+        p.setInput(new StringReader(xml));
+        int ev = p.getEventType();
+        boolean sawRoot = false;
+        boolean sawPriv = false;
+        int permCount = 0;
+        ArrayList<String> gotPerms = new ArrayList<String>();
+        while (ev != XmlPullParser.END_DOCUMENT) {
+            if (ev == XmlPullParser.START_TAG) {
+                String name = p.getName();
+                if (!sawRoot) {
+                    if (!expectedRoot.equals(name)) throw new Exception("XML 根节点错误: " + name);
+                    sawRoot = true;
+                }
+                if ("privapp-permissions".equals(name)) {
+                    String pkg = p.getAttributeValue(null, "package");
+                    if (!"com.sgs.next".equals(pkg)) throw new Exception("XML package 不匹配");
+                    sawPriv = true;
+                } else if ("permission".equals(name)) {
+                    String pn = p.getAttributeValue(null, "name");
+                    if (pn == null || !pn.matches("[A-Za-z0-9_.]+")) throw new Exception("XML 权限名非法");
+                    permCount++;
+                    if (!gotPerms.contains(pn)) gotPerms.add(pn);
+                }
+            }
+            ev = p.next();
+        }
+        if (!sawRoot || !sawPriv || permCount == 0) throw new Exception("XML 结构校验失败");
+        if (requiredPerms != null) {
+            for (String rp : requiredPerms) {
+                if (!gotPerms.contains(rp)) throw new Exception("XML 权限覆盖校验失败: " + rp);
+            }
+        }
+    }
+
+    private static void writeTextFile(File f, String text) throws Exception {
+        FileOutputStream fos = new FileOutputStream(f);
+        try {
+            fos.write(text.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            try { fos.getFD().sync(); } catch (Throwable ignored) {}
+        } finally { fos.close(); }
+    }
+
+    private static void prepareSgsPrivFromApk(File apk, int expectedCode) throws Exception {
+        SgsApkInfo apkInfo = parseSgsApkManifest(apk);
+        if (apkInfo.versionCodeMajor != 0) throw new Exception("暂不支持 versionCodeMajor 非 0 的小哥 APK");
+        if (!"com.sgs.next".equals(apkInfo.packageName) || apkInfo.versionCode != expectedCode
+                || apkInfo.permissions.isEmpty()) {
+            throw new Exception("APK 包名/版本/权限校验失败: " + apkInfo.packageName + "/" + apkInfo.versionCode);
+        }
+        File moduleDir = new File("/data/adb/modules/sfhook_zygisk");
+        File dest = new File(moduleDir, "system/priv-app/SgsNext/SgsNext.apk");
+        File base = new File(moduleDir, "system/etc/permissions/privapp-permissions-com.sgs.next.xml");
+        File parent = dest.getParentFile();
+        if (parent != null) parent.mkdirs();
+        backupFile(dest);
+        backupFile(base);
+        File marker = new File(moduleDir, "update_in_progress");
+        try {
+            writeTextFile(marker, "preparing\n");
+            String oldXml = readFileText(base);
+            ArrayList<String> perms = new ArrayList<String>();
+            Matcher m = Pattern.compile("<permission\\s+name=\"([^\"]+)\"").matcher(oldXml);
+            while (m.find()) {
+                String perm = m.group(1);
+                if (perm.matches("[A-Za-z0-9_.]+") && !perms.contains(perm)) perms.add(perm);
+            }
+            for (String perm : apkInfo.permissions) {
+                if (!perms.contains(perm)) perms.add(perm);
+            }
+            for (String perm : apkInfo.permissions) {
+                if (!perms.contains(perm)) throw new Exception("权限覆盖校验失败: " + perm);
+            }
+            Collections.sort(perms);
+            StringBuilder sb = new StringBuilder();
+            sb.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n    <privapp-permissions package=\"com.sgs.next\">\n");
+            for (String perm : perms) sb.append("        <permission name=\"").append(perm).append("\" />\n");
+            sb.append("    </privapp-permissions>\n</permissions>\n");
+            validateXml(sb.toString(), "permissions", apkInfo.permissions);
+            writeXmlAtomic(base, sb.toString());
+            File tmpApk = new File(parent, "SgsNext.apk.new");
+            copyFileRaw(apk, tmpApk);
+            if (tmpApk.length() < 1024 * 1024 || tmpApk.length() != apk.length()) {
+                throw new Exception("复制系统化 APK 大小校验失败");
+            }
+            runCommandCapture(new String[]{"/system/bin/chmod", "644", tmpApk.getAbsolutePath()});
+            runCommandCapture(new String[]{"/system/bin/mv", "-f", tmpApk.getAbsolutePath(), dest.getAbsolutePath()});
+            writeTextFile(marker, "prepared\n");
+        } catch (Throwable e) {
+            boolean restoreOk = true;
+            try { restoreBackup(dest); } catch (Throwable ignored) { restoreOk = false; }
+            try { restoreBackup(base); } catch (Throwable ignored) { restoreOk = false; }
+            if (!restoreOk) {
+                try { new File(moduleDir, "disable").createNewFile(); } catch (Throwable ignored) {}
+            } else {
+                try { marker.delete(); } catch (Throwable ignored) {}
+            }
+            throw new Exception("准备系统化失败，已恢复备份" + (restoreOk ? "" : "失败，已禁用模块") + ": " + e.getMessage());
+        }
+    }
+
+    private static void runSgsUpdateAsync(final JSONObject info, final int latestCode, final String latestName,
+                                          final String releaseDesc, final int oldCode) {
+        final File dir = new File(dataDir, "sgs-update");
+        final File apk = new File(dir, "sgs-next-" + latestCode + ".apk");
+        final File moduleDir = new File("/data/adb/modules/sfhook_zygisk");
+        final File marker = new File(moduleDir, "update_in_progress");
+        boolean prepared = false;
+        boolean installed = false;
+        try {
+            String url = info.optString("package64Url", "");
+            if (url.isEmpty()) url = info.optString("packageUrl", "");
+            String expectedMd5 = info.optString("package64Md5", "");
+            if (expectedMd5.isEmpty()) expectedMd5 = info.optString("md5", "");
+            dir.mkdirs();
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsStage = "download"; sgsMessage = "正在下载小哥APP..."; sgsDone = 0; sgsTotal = 0; sgsResult = null;
+            }
+            String[] gotMd5 = new String[]{""};
+            File part = new File(apk.getAbsolutePath() + ".part");
+            try { part.delete(); } catch (Throwable ignored) {}
+            downloadSgsFileWithMd5(url, part, 300L * 1024L * 1024L, gotMd5);
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsStage = "verify"; sgsMessage = "正在校验安装包...";
+                sgsDone = part.length(); sgsTotal = part.length();
+            }
+            if (!expectedMd5.equalsIgnoreCase(gotMd5[0])) {
+                try { part.delete(); } catch (Throwable ignored) {}
+                throw new Exception("小哥 APK MD5 校验失败");
+            }
+            if (apk.exists()) apk.delete();
+            if (!part.renameTo(apk)) throw new Exception("APK 临时文件移动失败");
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsStage = "priv"; sgsMessage = "正在准备系统化与权限白名单...";
+            }
+            prepareSgsPrivFromApk(apk, latestCode);
+            prepared = true;
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsStage = "install"; sgsMessage = "正在安装小哥APP...";
+            }
+            File installTmp = new File("/data/local/tmp", "sf-sgs-update-" + latestCode + ".apk");
+            String installOut;
+            try {
+                try { installTmp.delete(); } catch (Throwable ignored) {}
+                copyFileRaw(apk, installTmp);
+                runCommandCapture(new String[]{"/system/bin/chmod", "644", installTmp.getAbsolutePath()});
+                installOut = runCommandCapture(new String[]{"/system/bin/pm", "install", "-r", installTmp.getAbsolutePath()});
+                installed = installOut.contains("Success") || installOut.startsWith("exit=0");
+            } finally {
+                try { installTmp.delete(); } catch (Throwable ignored) {}
+            }
+            String newName = "";
+            int newCode = 0;
+            if (installed) {
+                runCommandCapture(new String[]{"/system/bin/am", "force-stop", "com.sgs.next"});
+                newCode = activeSgsVersionCode();
+                String newDump = runCommandCapture(new String[]{"/system/bin/dumpsys", "package", "com.sgs.next"});
+                newName = packageVersionName(newDump);
+                installed = newCode >= latestCode;
+            }
+            if (!installed) throw new Exception("小哥 APK 安装或版本校验失败");
+            try { marker.delete(); } catch (Throwable ignored) {}
+            writeSgsRebootPending(newCode, newName);
+            JSONObject result = new JSONObject();
+            result.put("ok", true);
+            result.put("reboot_required", true);
+            result.put("has_update", true);
+            result.put("latest_version", latestName);
+            result.put("latest_version_code", latestCode);
+            result.put("release_desc", releaseDesc);
+            result.put("installed_version", newName);
+            result.put("installed_version_code", newCode);
+            result.put("priv_refreshed", true);
+            result.put("output", installOut);
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsResult = result;
+                sgsStage = "done";
+                sgsMessage = "小哥APP已更新到 " + newName + "，系统化已重做";
+                sgsCacheFile().delete();
+                try { new File("/data/user/0/com.sgs.next/files/sgs-update.json").delete(); } catch (Throwable ignored) {}
+                sgsUpdating = false;
+            }
+        } catch (Throwable e) {
+            boolean markerExists = marker.isFile();
+            boolean transactionStarted = prepared || markerExists;
+            if (transactionStarted) {
+                try { writeTextFile(marker, "rolling_back\n"); } catch (Throwable ignored) {}
+            }
+            boolean restoreOk = true;
+            if (transactionStarted) {
+                try { restoreBackup(new File(moduleDir, "system/priv-app/SgsNext/SgsNext.apk")); } catch (Throwable ignored) { restoreOk = false; }
+                try { restoreBackup(new File(moduleDir, "system/etc/permissions/privapp-permissions-com.sgs.next.xml")); } catch (Throwable ignored) { restoreOk = false; }
+            }
+            boolean rollbackOk = true;
+            String rollbackOut = "";
+            int rollbackCode = 0;
+            int activeCode = activeSgsVersionCode();
+            if (activeCode != oldCode) {
+                rollbackOut = runCommandCapture(new String[]{"/system/bin/pm", "uninstall-system-updates", "com.sgs.next"});
+                rollbackCode = activeSgsVersionCode();
+                rollbackOk = rollbackCode == oldCode && rollbackCode > 0
+                    && (rollbackOut.contains("Success") || rollbackOut.startsWith("exit=0"));
+            } else {
+                rollbackCode = activeCode;
+            }
+            boolean disabled = false;
+            boolean needDisable = !restoreOk || (activeCode != oldCode && !rollbackOk);
+            if (needDisable) {
+                try {
+                    File df = new File(moduleDir, "disable");
+                    df.createNewFile();
+                    disabled = df.isFile();
+                } catch (Throwable ignored) {
+                    disabled = false;
+                }
+            }
+            if (!needDisable || disabled) {
+                try { marker.delete(); } catch (Throwable ignored) {}
+            }
+            JSONObject result = new JSONObject();
+            try {
+                result.put("ok", false);
+                result.put("has_update", true);
+                result.put("latest_version", latestName);
+                result.put("latest_version_code", latestCode);
+                result.put("release_desc", releaseDesc);
+                result.put("priv_refreshed", restoreOk);
+                result.put("rollback_version_code", rollbackCode);
+                result.put("rollback_ok", rollbackOk);
+                result.put("module_disabled_for_safety", disabled);
+                result.put("rollback_output", rollbackOut);
+                result.put("message", "更新失败: " + e.getMessage() + (disabled ? "，已禁用模块防止重启崩溃" : ""));
+            } catch (Throwable ignored) {}
+            synchronized (SGS_UPDATE_LOCK) {
+                sgsResult = result;
+                sgsStage = "error";
+                sgsMessage = "更新失败: " + e.getMessage() + (disabled ? "，已禁用模块防止重启崩溃" : "");
+                sgsUpdating = false;
+            }
+        } finally {
+            try { apk.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void handleSgsUpdate(OutputStream out) {
+        synchronized (SGS_UPDATE_LOCK) {
+            if (sgsUpdating) {
+                try {
+                    send(out, 200, "application/json",
+                        "{\"ok\":false,\"message\":\"小哥更新正在进行中\"}", true);
+                } catch (Throwable ignored) {}
+                return;
+            }
+        }
+        try {
+            if (readSgsRebootPending() != null) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"已有小哥更新待重启，请先重启设备\"}", true);
+                return;
+            }
+            JSONObject info = readSgsCachedInfo();
+            if (info == null) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"暂无小哥更新缓存，请先打开一次小哥\"}", true);
+                return;
+            }
+            String dump = runCommandCapture(new String[]{"/system/bin/dumpsys", "package", "com.sgs.next"});
+            int curCode = packageVersionCode(dump);
+            if (curCode <= 0) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"未检测到已安装的小哥APP，无法在线更新\"}", true);
+                return;
+            }
+            int latestCode = parseIntSafe(info.optString("versionCode", "0"), 0);
+            String latestName = info.optString("versionName", "");
+            String releaseDesc = info.optString("releaseDesc", "");
+            if (latestCode <= curCode) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"小哥APP已是最新版本\"}", true);
+                return;
+            }
+            String url = info.optString("package64Url", "");
+            if (url.isEmpty()) url = info.optString("packageUrl", "");
+            String expectedMd5 = info.optString("package64Md5", "");
+            if (expectedMd5.isEmpty()) expectedMd5 = info.optString("md5", "");
+            if (url.isEmpty() || expectedMd5.isEmpty()) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"小哥更新缓存缺少 APK 地址或 MD5\"}", true);
+                return;
+            }
+            synchronized (SGS_UPDATE_LOCK) {
+                if (sgsUpdating) {
+                    send(out, 200, "application/json",
+                        "{\"ok\":false,\"message\":\"小哥更新正在进行中\"}", true);
+                    return;
+                }
+                sgsUpdating = true;
+                sgsStage = "download";
+                sgsMessage = "准备下载小哥APP...";
+                sgsDone = 0;
+                sgsTotal = 0;
+                sgsResult = null;
+            }
+            final JSONObject finfo = info;
+            final int flatest = latestCode;
+            final String fname = latestName;
+            final String fdesc = releaseDesc;
+            final int fold = curCode;
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    runSgsUpdateAsync(finfo, flatest, fname, fdesc, fold);
+                }
+            }, "sf-sgs-update");
+            t.setDaemon(true);
+            t.start();
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("started", true);
+            o.put("latest_version", latestName);
+            o.put("latest_version_code", latestCode);
+            send(out, 200, "application/json", o.toString(), true);
+        } catch (Throwable e) {
+            synchronized (SGS_UPDATE_LOCK) { sgsUpdating = false; }
+            try {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":" + JSONObject.quote("小哥更新失败: " + e.getMessage()) + "}", true);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void handleUpdateProgress(OutputStream out) {
@@ -1517,6 +2464,7 @@ public final class WebUiServer {
             }
             int latestCode = manifest.optInt("versionCode", 0);
             String downloadUrl = manifest.optString("zip", "");
+            String downloadMirrorUrl = manifest.optString("zip_mirror", "");
             String expectSha = manifest.optString("sha256", "").toLowerCase(Locale.US);
             if (downloadUrl.isEmpty() || expectSha.isEmpty()) {
                 send(out, 200, "application/json", "{\"ok\":false,\"message\":\"更新清单缺少 zip 或 sha256\"}", true);
@@ -1525,12 +2473,21 @@ public final class WebUiServer {
             updateStage = "download";
             updateDone = 0;
             updateTotal = 0;
-            byte[] data;
-            try {
-                data = httpGetBytes(downloadUrl, UPDATE_MAX_BYTES, true);
-            } catch (Throwable e) {
+            byte[] data = null;
+            Throwable lastErr = null;
+            String[] downloadUrls = downloadMirrorUrl.isEmpty()
+                ? new String[]{downloadUrl}
+                : new String[]{downloadUrl, downloadMirrorUrl};
+            for (int i = 0; i < downloadUrls.length && data == null; i++) {
+                try {
+                    data = httpGetBytes(downloadUrls[i], UPDATE_MAX_BYTES, true);
+                } catch (Throwable e) {
+                    lastErr = e;
+                }
+            }
+            if (data == null) {
                 send(out, 200, "application/json",
-                    "{\"ok\":false,\"message\":" + JSONObject.quote("下载失败: " + e.getMessage()) + "}", true);
+                    "{\"ok\":false,\"message\":" + JSONObject.quote("下载失败: " + (lastErr != null ? lastErr.getMessage() : "")) + "}", true);
                 return;
             }
             updateStage = "verify";
@@ -1605,6 +2562,11 @@ public final class WebUiServer {
 
     private static void handleReboot(OutputStream out) {
         try {
+            if (sgsUpdating || new File("/data/adb/modules/sfhook_zygisk/update_in_progress").isFile()) {
+                send(out, 200, "application/json",
+                    "{\"ok\":false,\"message\":\"更新尚未完成，暂不能重启\"}", true);
+                return;
+            }
             new ProcessBuilder("/system/bin/svc", "power", "reboot").start();
             send(out, 200, "application/json", "{\"ok\":true,\"message\":\"正在重启\"}", true);
         } catch (Throwable e) {
@@ -1643,23 +2605,52 @@ public final class WebUiServer {
             } finally {
                 try { in.close(); } catch (Throwable ignored) {}
             }
-            String name = "sfhook-log-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-                .format(new java.util.Date()) + ".txt";
-            StringBuilder head = new StringBuilder();
-            head.append("HTTP/1.1 200 OK\r\n");
-            head.append("Content-Type: text/plain; charset=utf-8\r\n");
-            head.append("Content-Disposition: attachment; filename=\"").append(name).append("\"\r\n");
-            head.append("Content-Length: ").append(data.length).append("\r\n");
-            head.append("Cache-Control: no-store\r\n");
-            head.append("Connection: close\r\n");
-            head.append("Access-Control-Allow-Origin: *\r\n");
-            head.append("Access-Control-Allow-Headers: X-SFHOOK-Token, Content-Type\r\n");
-            head.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            head.append("Access-Control-Expose-Headers: Content-Disposition\r\n");
-            head.append("\r\n");
-            out.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
-            out.write(data);
-            out.flush();
+            try {
+                File serviceLog = new File("/data/adb/sf-mic-relay/service.log");
+                if (serviceLog.isFile() && serviceLog.length() > 0) {
+                    FileInputStream sin = new FileInputStream(serviceLog);
+                    byte[] extra;
+                    try { extra = readAll(sin); } finally { try { sin.close(); } catch (Throwable ignored) {} }
+                    byte[] header = "\n===== /data/adb/sf-mic-relay/service.log =====\n".getBytes(StandardCharsets.UTF_8);
+                    byte[] merged = new byte[data.length + header.length + extra.length];
+                    System.arraycopy(data, 0, merged, 0, data.length);
+                    System.arraycopy(header, 0, merged, data.length, header.length);
+                    System.arraycopy(extra, 0, merged, data.length + header.length, extra.length);
+                    data = merged;
+                }
+            } catch (Throwable ignored) {}
+            String name = "sfhook-log.txt";
+            File exported = null;
+            String[] dirs = new String[]{"/storage/emulated/0/Download", "/sdcard/Download", "/data/local/tmp"};
+            for (String dir : dirs) {
+                try {
+                    File d = new File(dir);
+                    if (!d.isDirectory()) d.mkdirs();
+                    if (!d.isDirectory()) continue;
+                    File target = new File(d, name);
+                    FileOutputStream fos = new FileOutputStream(target, false);
+                    try {
+                        fos.write(data);
+                        fos.flush();
+                        fos.getFD().sync();
+                    } finally {
+                        fos.close();
+                    }
+                    try { Runtime.getRuntime().exec(new String[]{"/system/bin/chmod", "644", target.getAbsolutePath()}).waitFor(); } catch (Throwable ignored) {}
+                    exported = target;
+                    break;
+                } catch (Throwable ignored) {}
+            }
+            if (exported == null) {
+                send(out, 200, "application/json", "{\"ok\":false,\"message\":\"保存日志文件失败\"}", true);
+                return;
+            }
+            JSONObject obj = new JSONObject();
+            obj.put("ok", true);
+            obj.put("path", exported.getAbsolutePath());
+            obj.put("name", name);
+            obj.put("size", data.length);
+            send(out, 200, "application/json", obj.toString(), true);
         } catch (Throwable e) {
             try {
                 send(out, 200, "application/json",

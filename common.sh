@@ -88,6 +88,57 @@ install_privapp() {
   chmod 644 "$dest_dir/${APP_DIR}.apk"
   return 0
 }
+generate_privapp_xml() {
+  moddir="$1"
+  base="$moddir/system/etc/permissions/privapp-permissions-com.sgs.next.xml"
+  apk="$moddir/system/priv-app/SgsNext/SgsNext.apk"
+  tool="$moddir/ManifestTool.dex"
+  [ -f "$base" ] && [ -f "$apk" ] || return 1
+  tmp=""
+  if [ -f "$tool" ] && command -v app_process >/dev/null 2>&1; then
+    tmp=$(mktemp "$moddir/.manifest.XXXXXX" 2>/dev/null) || return 1
+    ANDROID_DATA=/data ANDROID_ROOT=/system CLASSPATH="$tool" \
+      app_process -Djava.class.path="$tool" /system/bin \
+      com.xhr.sfhook.tool.ManifestTool "$apk" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  else
+    return 1
+  fi
+  pkg=$(sed -n 's/^PKG=//p' "$tmp" | head -n 1)
+  vc=$(sed -n 's/^VC=//p' "$tmp" | head -n 1)
+  perms="$moddir/.perms.$$"
+  {
+    sed -n 's/.*<permission name="\([^"]*\)".*/\1/p' "$base"
+    sed -n 's/^PERM=//p' "$tmp"
+  } | LC_ALL=C sort -u > "$perms"
+  rm -f "$tmp"
+  if [ "$pkg" != "com.sgs.next" ] || [ -z "$vc" ] || [ "$vc" = "0" ] || [ ! -s "$perms" ]; then
+    rm -f "$perms"; return 1
+  fi
+  bakdir="$moddir/backup"
+  mkdir -p "$bakdir"
+  cp -f "$base" "$bakdir/privapp-permissions-com.sgs.next.xml.bak" 2>/dev/null || true
+  rm -f "$base.bak" "$moddir/system/etc/sysconfig/com.sgs.next.xml" "$moddir/system/etc/sysconfig/com.sgs.next.xml.bak" 2>/dev/null || true
+  btmp="${base}.new"
+  {
+    echo '<?xml version="1.0" encoding="utf-8"?>'
+    echo '<permissions>'
+    echo '    <privapp-permissions package="com.sgs.next">'
+    while IFS= read -r perm; do
+      case "$perm" in (*[!A-Za-z0-9_.]*|'') continue ;; esac
+      echo "        <permission name=\"$perm\" />"
+    done < "$perms"
+    echo '    </privapp-permissions>'
+    echo '</permissions>'
+  } > "$btmp"
+  chmod 644 "$btmp"
+  mv -f "$btmp" "$base" || {
+    cp -f "$bakdir/privapp-permissions-com.sgs.next.xml.bak" "$base" 2>/dev/null
+    rm -f "$perms" "$btmp"
+    return 1
+  }
+  rm -f "$perms"
+  return 0
+}
 
 magisk_bin() {
   for p in /data/adb/magisk/magisk /data/adb/magisk/magisk64 /data/adb/magisk/magisk32 /system/bin/magisk; do

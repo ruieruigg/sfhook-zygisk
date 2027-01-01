@@ -3,76 +3,152 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f3f6f9" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f141a" media="(prefers-color-scheme: dark)">
-  <title>顺丰小哥录音</title>
+  <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f2f5f8" media="(prefers-color-scheme: light)">
+  <title>顺丰小哥录音中继</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div id="pullIndicator" class="pull-indicator">下拉刷新</div>
-  <main class="panel">
-    <header>
-      <h1>顺丰小哥录音</h1>
-      <span id="status" class="status">读取中</span>
-    </header>
+  <header class="page-header">
+    <div class="header-inner">
+      <h1>顺丰小哥录音中继</h1>
+      <div class="status-switch">
+        <span>开关</span>
+        <label class="switch" title="开关">
+          <input id="enabled" type="checkbox">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+  </header>
+  <main id="content" class="page">
 
-    <section class="info">
-      <div><span>模块版本</span><b id="version">-</b></div>
-      <div><span>设备 ID</span><code id="device">-</code></div>
-      <div><span>当前卡密</span><b id="card">-</b></div>
-      <div><span>剩余时间</span><b id="remain">-</b></div>
+    <section class="card info-card">
+      <div class="card-head">
+        <span class="icon-badge">◉</span>
+        <div class="card-head-text">
+          <div class="card-title">运行状态</div>
+          <div class="card-desc">当前模块与录音中继信息</div>
+        </div>
+        <button id="sgsUpdateBtn" type="button" class="secondary small">更新小哥APP</button>
+      </div>
+      <div class="info-grid">
+        <div class="info-item copyable" id="deviceBox"><span>设备 ID</span><code id="device">-</code></div>
+        <div class="info-item copyable" id="cardBox"><span>当前卡密</span><b id="card">-</b></div>
+        <div class="info-three-row">
+          <div><span>模块版本</span><b id="version">-</b></div>
+          <div><span>激活状态</span><b id="activation">-</b></div>
+          <div><span>剩余时间</span><b id="remain">-</b></div>
+        </div>
+      </div>
     </section>
 
-    <section class="activate">
-      <div class="label-row">
-        <label for="cardInput">卡密</label>
-        <span id="message" class="message"></span>
+    <section class="card">
+      <div class="card-head">
+        <span class="icon-badge">◇</span>
+        <div class="card-head-text">
+          <div class="card-title">卡密授权</div>
+          <div class="card-desc">激活后启用模块功能</div>
+        </div>
+        <button id="unbindBtn" type="button" class="secondary small">解绑</button>
       </div>
-      <div class="input-row">
+      <div class="input-row card-input-row">
         <input id="cardInput" type="text" autocomplete="off" placeholder="输入卡密">
         <button id="activateBtn" type="button">激活</button>
       </div>
-      <button id="unbindBtn" type="button" class="secondary">解绑当前设备</button>
     </section>
 
-    <section class="toggle-row">
-      <label class="switch">
-        <input id="enabled" type="checkbox">
-        <span class="slider"></span>
-      </label>
-      <span>启用</span>
-      <div class="toggle-actions">
-        <button id="refreshBtn" type="button" class="secondary small">刷新状态</button>
+    <section class="card">
+      <div class="card-head">
+        <span class="icon-badge">⚙</span>
+        <div class="card-head-text">
+          <div class="card-title">运行模式</div>
+          <div class="card-desc">Hook 兼容 / 录音中继</div>
+        </div>
+        <button id="modeSaveBtn" type="button" class="small" style="display:none">保存配置</button>
+      </div>
+      <div class="field inline-field">
+        <label for="modeSelect">模式</label>
+        <select id="modeSelect" style="display:none">
+          <option value="relay">中继模式</option>
+          <option value="hook">Hook 模式</option>
+        </select>
+        <button id="modeOpenBtn" type="button" class="select-like">
+          <span id="modeLabel">中继模式</span>
+          <span class="chev"></span>
+        </button>
       </div>
     </section>
 
-    <section class="toggle-row">
-      <label class="switch">
-        <input id="debugLog" type="checkbox">
-        <span class="slider"></span>
-      </label>
-      <span>调试日志</span>
-      <span id="logSize" class="log-size">0 B</span>
-      <div id="logActions" class="toggle-actions" style="display:none">
+    <section class="card notice-card">
+      <div id="notice" class="notice centered">-</div>
+    </section>
+
+    <section class="card logs-update-card">
+      <div class="card-head">
+        <span class="icon-badge">◈</span>
+        <div class="card-head-text">
+          <div class="card-title debug-title">
+            <span>调试</span>
+            <span id="logSize" class="log-size">0 B</span>
+            <label class="switch">
+              <input id="debugLog" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        <button id="updateBtn" type="button" class="secondary small">检查模块更新</button>
+      </div>
+      <div id="logActions" class="action-row" style="display:none">
         <button id="exportLogBtn" type="button" class="secondary small">导出日志</button>
         <button id="clearLogBtn" type="button" class="secondary small">清空</button>
       </div>
-    </section>
-
-    <section class="notice">
-      <div id="notice">-</div>
-    </section>
-
-    <section class="update-box">
-      <div class="update-row">
-        <button id="updateBtn" type="button" class="secondary small">检查更新</button>
-        <span id="updateMsg" class="message update-msg"></span>
+      <div id="updateBox" class="update-box">
+        <div class="update-row">
+          <span id="updateMsg" class="message update-msg"></span>
+        </div>
+        <div id="updateProgress" class="progress" style="display:none"><div id="updateBar" class="progress-bar"></div></div>
+        <div id="updateLog" class="notice update-log" style="display:none"></div>
       </div>
-      <div id="updateProgress" class="progress" style="display:none"><div id="updateBar" class="progress-bar"></div></div>
-      <div id="updateLog" class="notice update-log" style="display:none"></div>
     </section>
-
   </main>
+
+  <div id="modeModal" class="modal-mask" style="display:none">
+    <div class="modal-sheet">
+      <div class="modal-title">运行模式</div>
+      <div class="preset-list">
+        <label class="preset-row">
+          <input type="radio" name="modeOption" value="relay">
+          <span class="preset-radio"></span>
+          <span class="preset-text"><b>中继模式</b><small>单路采集通话上下行，通过 AudioPolicy 注入</small></span>
+        </label>
+        <label class="preset-row">
+          <input type="radio" name="modeOption" value="hook">
+          <span class="preset-radio"></span>
+          <span class="preset-text"><b>Hook 模式</b><small>Zygisk + LSPlant 兼容模式</small></span>
+        </label>
+      </div>
+      <div class="modal-close-row">
+        <button id="modeCloseBtn" type="button" class="text-btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+
+  <div id="sgsModal" class="modal-mask" style="display:none">
+    <div class="modal-sheet">
+      <div class="modal-title">小哥APP更新</div>
+      <div id="sgsModalText" class="notice" style="white-space:pre-wrap"></div>
+      <div id="sgsProgress" class="progress" style="display:none"><div id="sgsBar" class="progress-bar"></div></div>
+      <div id="sgsStatusMsg" class="message"></div>
+      <div class="modal-close-row" style="gap:10px">
+        <button id="sgsLaterBtn" type="button" class="text-btn">稍后</button>
+        <button id="sgsNowBtn" type="button" class="small">立即更新</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <script src="token.js"></script>
   <script src="app.js"></script>

@@ -1,6 +1,6 @@
 id=sfhook_zygisk
-name=顺丰小哥录音
-version=v4.26
-versionCode=81
+name=顺丰小哥录音中继
+version=v5.3
+versionCode=165
 author=米斯特法默 QQ:263362890
-description=顺丰小哥通话录音特权（纯 Zygisk + LSPlant，无需 LSPosed）
+description=[未启用]

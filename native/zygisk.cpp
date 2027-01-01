@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 #include <cstdio>
 #include <cstring>
 
@@ -22,6 +23,105 @@ using zygisk::AppSpecializeArgs;
 using zygisk::ModuleBase;
 
 #define MODULE_DIR "/data/adb/modules/sfhook_zygisk"
+
+static jstring (*orig_get2)(JNIEnv *, jclass, jstring, jstring) = nullptr;
+static jstring (*orig_get1)(JNIEnv *, jclass, jstring) = nullptr;
+static jint (*orig_log_println)(JNIEnv *, jclass, jint, jint, jstring, jstring) = nullptr;
+static bool g_log_hook_installed = false;
+static char g_proc_name[256] = {0};
+static thread_local bool g_in_log_hook = false;
+
+static void save_sgs_update_msg(const char *msg) {
+    if (msg == nullptr) return;
+    const size_t max_len = 256 * 1024;
+    size_t len = 0;
+    while (len <= max_len && msg[len] != '\0') len++;
+    if (len == 0 || len > max_len) return;
+    const char *dir = "/data/user/0/com.sgs.next/files";
+    mkdir(dir, 0700);
+    char tmp[256], path[256];
+    std::snprintf(path, sizeof(path), "%s/sgs-update.json", dir);
+    std::snprintf(tmp, sizeof(tmp), "%s/sgs-update.json.tmp.%d", dir, (int) getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    bool ok = true;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, msg + off, len - off);
+        if (w <= 0) { ok = false; break; }
+        off += (size_t) w;
+    }
+    if (ok && msg[len - 1] != '\n') {
+        if (write(fd, "\n", 1) != 1) ok = false;
+    }
+    if (ok) fsync(fd);
+    close(fd);
+    if (ok) rename(tmp, path);
+    else unlink(tmp);
+}
+
+static jint relay_log_println(JNIEnv *env, jclass cls, jint bufID, jint priority, jstring tag, jstring msg) {
+    if (!g_in_log_hook && tag != nullptr && msg != nullptr && !env->ExceptionCheck()) {
+        g_in_log_hook = true;
+        bool ownException = false;
+        const char *t = env->GetStringUTFChars(tag, nullptr);
+        if (t == nullptr) ownException = true;
+        if (t != nullptr) {
+            if (std::strcmp(t, "Tag.AppUpdater") == 0
+                    && std::strcmp(g_proc_name, "com.sgs.next") == 0) {
+                if (!env->ExceptionCheck()) {
+                    const char *m = env->GetStringUTFChars(msg, nullptr);
+                    if (m == nullptr) ownException = true;
+                    if (m != nullptr) {
+                        if (std::strstr(m, "version check response=") != nullptr) {
+                            save_sgs_update_msg(m);
+                        }
+                        env->ReleaseStringUTFChars(msg, m);
+                    }
+                }
+            }
+            env->ReleaseStringUTFChars(tag, t);
+        }
+        if (ownException && env->ExceptionCheck()) env->ExceptionClear();
+        g_in_log_hook = false;
+    }
+    if (orig_log_println != nullptr && orig_log_println != relay_log_println) {
+        return orig_log_println(env, cls, bufID, priority, tag, msg);
+    }
+    return 0;
+}
+
+static void install_log_hook(JNIEnv *env, Api *api) {
+    if (g_log_hook_installed) return;
+    JNINativeMethod m[] = {
+        {"println_native", "(IILjava/lang/String;Ljava/lang/String;)I", (void *) relay_log_println},
+    };
+    api->hookJniNativeMethods(env, "android/util/Log", m, 1);
+    orig_log_println = (jint (*)(JNIEnv *, jclass, jint, jint, jstring, jstring)) m[0].fnPtr;
+    g_log_hook_installed = (orig_log_println != nullptr && orig_log_println != relay_log_println);
+    LOGI("log hook orig=%p installed=%d", (void *) orig_log_println, g_log_hook_installed ? 1 : 0);
+}
+
+static bool is_record_key(JNIEnv *env, jstring key) {
+    if (key == nullptr) return false;
+    const char *k = env->GetStringUTFChars(key, nullptr);
+    if (k == nullptr) return false;
+    bool match = (std::strcmp(k, "ro.sf.record.id") == 0);
+    env->ReleaseStringUTFChars(key, k);
+    return match;
+}
+
+static jstring relay_get2(JNIEnv *env, jclass cls, jstring key, jstring def) {
+    if (is_record_key(env, key)) return env->NewStringUTF("3173");
+    if (orig_get2 != nullptr) return orig_get2(env, cls, key, def);
+    return def;
+}
+
+static jstring relay_get1(JNIEnv *env, jclass cls, jstring key) {
+    if (is_record_key(env, key)) return env->NewStringUTF("3173");
+    if (orig_get1 != nullptr) return orig_get1(env, cls, key);
+    return env->NewStringUTF("");
+}
 
 static bool copy_if_needed(const char *src, const char *dst) {
     struct stat s;
@@ -76,14 +176,46 @@ static bool find_app_lib_dir(char *out, size_t out_size) {
 }
 
 static char g_libdir[PATH_MAX] = {0};
-static char g_proc_name[256] = {0};
 static jobject g_loader_ref = nullptr;
+
+static bool relay_guard_module(void) {
+#if defined(__LP64__)
+    const char *core_path = MODULE_DIR "/lib/arm64-v8a/libsfhook_core.so";
+#else
+    const char *core_path = MODULE_DIR "/lib/armeabi-v7a/libsfhook_core.so";
+#endif
+    void *core = dlopen(core_path, RTLD_NOW);
+    if (core == nullptr) {
+        LOGE("companion relay dlopen failed: %s", dlerror());
+        return false;
+    }
+    typedef int (*GuardFn)();
+    GuardFn guard = (GuardFn) dlsym(core, "sfhook_relay_guard");
+    int ok = guard != nullptr ? guard() : 0;
+    if (ok != 0x5A3C) {
+        LOGE("companion relay guard failed: %d", ok);
+        return false;
+    }
+    return true;
+}
 
 static void companion_handler(int fd) {
     char libdir[PATH_MAX];
     if (!find_app_lib_dir(libdir, sizeof(libdir))) {
         LOGE("companion: app lib dir not found");
         return;
+    }
+    char mode[32];
+    std::memset(mode, 0, sizeof(mode));
+    __system_property_get("persist.sfmicrelay.mode", mode);
+    if (std::strcmp(mode, "hook") != 0) {
+        char enabled[PROP_VALUE_MAX];
+        std::memset(enabled, 0, sizeof(enabled));
+        __system_property_get("persist.sfhook.enabled", enabled);
+        if (enabled[0] == '0' || enabled[0] == '\0') {
+            LOGE("companion: relay disabled");
+            return;
+        }
     }
 #if defined(__LP64__)
     const char *src_lib = MODULE_DIR "/lib/arm64-v8a";
@@ -249,10 +381,16 @@ public:
     }
     void preAppSpecialize(AppSpecializeArgs *args) override {
         target = false;
-        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
-        if (args == nullptr || args->nice_name == nullptr) return;
+        relayMode = false;
+        if (args == nullptr || args->nice_name == nullptr) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         const char *name = env->GetStringUTFChars(args->nice_name, nullptr);
-        if (name == nullptr) return;
+        if (name == nullptr) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         target = (std::strncmp(name, "com.sgs.next", 12) == 0 &&
                   (name[12] == '\0' || name[12] == ':'));
         LOGI("pre nice_name=%s target=%d", name, target ? 1 : 0);
@@ -260,7 +398,40 @@ public:
             std::snprintf(g_proc_name, sizeof(g_proc_name), "%s", name);
         }
         env->ReleaseStringUTFChars(args->nice_name, name);
-        if (!target) return;
+        if (!target) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+        char mode[32];
+        std::memset(mode, 0, sizeof(mode));
+        __system_property_get("persist.sfmicrelay.mode", mode);
+        relayMode = (std::strcmp(mode, "hook") != 0);
+        if (relayMode) {
+            install_log_hook(env, api);
+            int cfd = api->connectCompanion();
+            if (cfd >= 0) {
+                ssize_t n = read(cfd, g_libdir, sizeof(g_libdir) - 1);
+                if (n > 0) { g_libdir[n] = '\0'; LOGI("relay libdir=%s", g_libdir); }
+                close(cfd);
+            }
+            if (g_libdir[0] == '\0') {
+                LOGE("relay guard companion rejected");
+                return;
+            }
+            JNINativeMethod methods2[] = {
+                {"native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (void *) relay_get2},
+            };
+            api->hookJniNativeMethods(env, "android/os/SystemProperties", methods2, 1);
+            orig_get2 = (jstring (*)(JNIEnv *, jclass, jstring, jstring)) methods2[0].fnPtr;
+            JNINativeMethod methods1[] = {
+                {"native_get", "(Ljava/lang/String;)Ljava/lang/String;", (void *) relay_get1},
+            };
+            api->hookJniNativeMethods(env, "android/os/SystemProperties", methods1, 1);
+            orig_get1 = (jstring (*)(JNIEnv *, jclass, jstring)) methods1[0].fnPtr;
+            LOGI("relay mode jni hook orig_get2=%p orig_get1=%p", (void *) orig_get2, (void *) orig_get1);
+            return;
+        }
+        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
         int cfd = api->connectCompanion();
         if (cfd >= 0) {
             ssize_t n = read(cfd, g_libdir, sizeof(g_libdir) - 1);
@@ -269,13 +440,14 @@ public:
         }
     }
     void postAppSpecialize(const AppSpecializeArgs *args) override {
-        if (!target || g_libdir[0] == '\0' || args == nullptr) return;
+        if (!target || relayMode || g_libdir[0] == '\0' || args == nullptr) return;
         invoke_hook(env, g_libdir);
     }
 private:
     Api *api = nullptr;
     JNIEnv *env = nullptr;
     bool target = false;
+    bool relayMode = false;
 };
 
 REGISTER_ZYGISK_MODULE(SfHookModule)

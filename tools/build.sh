@@ -27,7 +27,7 @@ CXXINC="-isystem $SYSROOT/usr/include/c++/v1"
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/boot" "$BUILD/bootdex" \
-         "$BUILD/hookclasses" "$BUILD/hookdex" "$BUILD/fakelibs" \
+         "$BUILD/hookclasses" "$BUILD/hookdex" "$BUILD/relayboot" "$BUILD/relaybootdex" "$BUILD/fakelibs" \
          "$BUILD/obj64" "$BUILD/obj32" "$OUT"
 ar rcs "$BUILD/fakelibs/libssp_nonshared.a" 2>/dev/null || true
 
@@ -53,11 +53,26 @@ javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/classes" \
   "$BUILD/classes"/com/xhr/sfhook/webui/*.class
 rc4 "$BUILD/dex/classes.dex" "$ROOT/WebUiServer.dex.enc"
 
+mkdir -p "$BUILD/toolclasses" "$BUILD/tooldex"
+javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/toolclasses" \
+  "$ROOT/java/com/xhr/sfhook/tool/ManifestTool.java"
+"$D8" --release --lib "$ANDROID_JAR" --output "$BUILD/tooldex" \
+  "$BUILD/toolclasses"/com/xhr/sfhook/tool/*.class
+cp -f "$BUILD/tooldex/classes.dex" "$ROOT/ManifestTool.dex"
+chmod 644 "$ROOT/ManifestTool.dex"
+
 javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/boot" \
   "$ROOT/java/com/xhr/sfhook/boot/WebUiBootstrap.java"
 "$D8" --release --lib "$ANDROID_JAR" --output "$BUILD/bootdex" \
   "$BUILD/boot"/com/xhr/sfhook/boot/*.class
 cp -f "$BUILD/bootdex/classes.dex" "$ROOT/WebUiBootstrap.dex"
+
+javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/relayboot" \
+  "$ROOT/java/com/xhr/sfhook/boot/RelayBootstrap.java"
+"$D8" --release --lib "$ANDROID_JAR" --output "$BUILD/relaybootdex" \
+  "$BUILD/relayboot"/com/xhr/sfhook/boot/*.class
+cp -f "$BUILD/relaybootdex/classes.dex" "$ROOT/RelayBootstrap.dex"
+chmod 644 "$ROOT/RelayBootstrap.dex"
 
 # ---- hook dex ----
 javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/hookclasses" \
@@ -66,8 +81,18 @@ javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/hookclasses" \
   "$BUILD/hookclasses"/com/xhr/sfhook/pine/*.class
 rc4 "$BUILD/hookdex/classes.dex" "$ROOT/SfHook.dex.enc"
 
+# ---- relay dex ----
+mkdir -p "$BUILD/relayclasses" "$BUILD/relaydex"
+javac -source 8 -target 8 -classpath "$ANDROID_JAR" -d "$BUILD/relayclasses" \
+  "$ROOT"/java/com/xhr/micrelay/*.java
+"$D8" --release --lib "$ANDROID_JAR" --output "$BUILD/relaydex" \
+  "$BUILD/relayclasses"/com/xhr/micrelay/*.class
+rc4 "$BUILD/relaydex/classes.dex" "$ROOT/RelayMain.dex.enc"
+rm -f "$ROOT/RelayMain.dex"
+
 DEX_MD5=$(md5sum "$ROOT/SfHook.dex.enc" | cut -d' ' -f1)
 WEBUI_MD5=$(md5sum "$ROOT/WebUiServer.dex.enc" | cut -d' ' -f1)
+RELAY_MD5=$(md5sum "$ROOT/RelayMain.dex.enc" | cut -d' ' -f1)
 
 # ---- native ----
 compile_xz() {
@@ -94,7 +119,7 @@ build_arm64() {
   BRIDGE_MD5=$(md5sum "$ROOT/lib/$abi/libsfhook_lsplant.so" | cut -d' ' -f1)
   PLANT_MD5=$(md5sum "$ROOT/lib/$abi/liblsplant.so" | cut -d' ' -f1)
   "$CXX" --target="$target" --sysroot="$SYSROOT" -resource-dir "$RESDIR" -O2 -fPIC -shared \
-    -DSFHOOK_DEX_MD5=\""$DEX_MD5"\" -DSFHOOK_WEBUI_MD5=\""$WEBUI_MD5"\" \
+    -DSFHOOK_DEX_MD5=\""$DEX_MD5"\" -DSFHOOK_WEBUI_MD5=\""$WEBUI_MD5"\" -DSFHOOK_RELAY_MD5=\""$RELAY_MD5"\" \
     -DSFHOOK_BRIDGE_MD5=\""$BRIDGE_MD5"\" -DSFHOOK_LSPLANT_MD5=\""$PLANT_MD5"\" \
     -Wl,--pack-dyn-relocs=none -o "$ROOT/lib/$abi/libsfhook_core.so" "$ROOT/native/sfhook_core.cpp" \
     -L"$BUILD/fakelibs" -llog -ldl
@@ -121,7 +146,7 @@ build_arm() {
   BRIDGE_MD5=$(md5sum "$ROOT/lib/$abi/libsfhook_lsplant.so" | cut -d' ' -f1)
   PLANT_MD5=$(md5sum "$ROOT/lib/$abi/liblsplant.so" | cut -d' ' -f1)
   "$CXX" --target="$target" --sysroot="$SYSROOT" -resource-dir "$RESDIR" -O2 -fPIC -shared \
-    -DSFHOOK_DEX_MD5=\""$DEX_MD5"\" -DSFHOOK_WEBUI_MD5=\""$WEBUI_MD5"\" \
+    -DSFHOOK_DEX_MD5=\""$DEX_MD5"\" -DSFHOOK_WEBUI_MD5=\""$WEBUI_MD5"\" -DSFHOOK_RELAY_MD5=\""$RELAY_MD5"\" \
     -DSFHOOK_BRIDGE_MD5=\""$BRIDGE_MD5"\" -DSFHOOK_LSPLANT_MD5=\""$PLANT_MD5"\" \
     -Wl,--pack-dyn-relocs=none -o "$ROOT/lib/$abi/libsfhook_core.so" "$ROOT/native/sfhook_core.cpp" \
     -L"$BUILD/fakelibs" -llog -ldl
@@ -146,7 +171,8 @@ files = [
     'lib/arm64-v8a/libsfhook_core.so', 'lib/armeabi-v7a/libsfhook_core.so',
     'lib/arm64-v8a/liblsplant.so', 'lib/armeabi-v7a/liblsplant.so',
     'lib/arm64-v8a/libsfhook_lsplant.so', 'lib/armeabi-v7a/libsfhook_lsplant.so',
-    'common.sh', 'post-fs-data.sh', 'service.sh', 'uninstall.sh'
+    'RelayMain.dex.enc', 'RelayBootstrap.dex', 'ManifestTool.dex',
+    'common.sh', 'post-fs-data.sh', 'service.sh', 'relay_ctl.sh', 'uninstall.sh'
 ]
 lines = []
 for f in files:
@@ -196,10 +222,12 @@ for line in prop.splitlines():
         try: vc = int(line.split('=', 1)[1].strip())
         except ValueError: pass
 data = open(zip_path, 'rb').read()
+blob_sha = hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 manifest = {
     'version': version,
     'versionCode': vc,
     'zip': 'https://gitee.com/xhr-git/release/raw/%s/dist/%s' % (branch, os.path.basename(zip_path)),
+    'zip_mirror': 'https://raw.gitcode.com/xuhairui/release-repo/blobs/%s/dist/%s' % (blob_sha, os.path.basename(zip_path)),
     'sha256': hashlib.sha256(data).hexdigest(),
     'changelog': changelog,
 }

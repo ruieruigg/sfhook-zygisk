@@ -88,6 +88,11 @@ if install_privapp "$PRIV"; then
 else
   abort "! 复制顺丰小哥 APK 失败"
 fi
+if generate_privapp_xml "$MODPATH"; then
+  ui_print "- 已按小哥 APK Manifest 动态生成 privapp 白名单"
+else
+  abort "! 解析小哥 APK Manifest 权限失败，已中止安装（避免白名单不完整导致卡第一屏）"
+fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
