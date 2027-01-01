@@ -1,0 +1,5 @@
+schemaVersion: 1
+id: sfhook_zygisk
+name: 顺丰小哥录音Hook
+summary: 顺丰小哥通话录音 Hook / 中继模块，支持 Zygisk，双模式可切换
+description: README.md
