@@ -32,6 +32,7 @@ public final class RelayService {
     private final int captureRate;
     private final int mixRate;
     private final int[] injectSources;
+    private final String captureChannels;
     private final int[] targetUids;
     private final int[] excludeUids;
     private final boolean debugWav;
@@ -78,6 +79,7 @@ public final class RelayService {
         this.captureRate = parseInt(p.getProperty("capture_rate", "16000"), 16000);
         this.mixRate = parseInt(p.getProperty("mix_rate", "48000"), 48000);
         this.injectSources = parseList(p.getProperty("inject_sources", "4"));
+        this.captureChannels = normalizeChannels(p.getProperty("capture_channels", "auto"));
         int[] configuredUids = parseList(p.getProperty("target_uids", ""));
         java.util.LinkedHashSet<Integer> uidSet = new java.util.LinkedHashSet<Integer>();
         for (int u : configuredUids) uidSet.add(u);
@@ -525,13 +527,15 @@ public final class RelayService {
                 }
                 continue;
             }
-            AudioRecord rec = openRecord(callSource);
-            if (rec == null) {
+            CaptureSession session = openCapture(callSource);
+            if (session == null) {
                 sleepQuiet(1000L);
                 continue;
             }
+            AudioRecord rec = session.record;
             activeRecord = rec;
-            logEvent("capture start source=" + callSource + " rate=" + captureRate);
+            logEvent("capture start source=" + callSource + " rate=" + captureRate
+                    + " channels=" + session.channelCount + " probe=" + session.probeResult);
             if (Build.VERSION.SDK_INT >= 34 && !fgVerifyPending) {
                 fgVerifyPending = true;
                 new Thread(new Runnable() {
@@ -547,8 +551,9 @@ public final class RelayService {
             if (debugWav) {
                 try {
                     callIndex++;
-                    File wf = new File(dataDir, "call-" + System.currentTimeMillis() + ".wav");
-                    wav = new WavWriter(wf, captureRate);
+                    File wf = new File(dataDir, "call-" + System.currentTimeMillis()
+                            + (session.channelCount == 2 ? "-st.wav" : "-mo.wav"));
+                    wav = new WavWriter(wf, captureRate, session.channelCount);
                     Log.i(TAG, "capture wav=" + wf.getAbsolutePath());
                 } catch (Throwable t) {
                     Log.e(TAG, "wav open failed", t);
@@ -557,12 +562,40 @@ public final class RelayService {
             try {
                 rec.startRecording();
                 int min = Math.max(1600, captureRate / 10);
-                short[] buf = new short[min];
+                short[] buf = new short[min * session.channelCount];
+                long rmsFrames = 0;
+                double rmsSum = 0.0;
+                boolean silentDetected = false;
                 while (running && isCallActive()) {
                     int n = rec.read(buf, 0, buf.length);
                     if (n > 0) {
-                        enqueueMono(buf, n);
-                        if (wav != null) wav.write(buf, n);
+                        if (session.channelCount == 2) {
+                            short[] mono = deinterleaveAverage(buf, n);
+                            if (wav != null) wav.write(buf, n);
+                            enqueueMono(mono, n / 2);
+                        } else {
+                            enqueueMono(buf, n);
+                            if (wav != null) wav.write(buf, n);
+                        }
+                        if (!session.silenceChecked && rmsFrames < captureRate) {
+                            int samples = session.channelCount == 2 ? n / 2 : n;
+                            int step = session.channelCount == 2 ? 2 : 1;
+                            for (int i = 0; i < n; i += step) {
+                                rmsSum += (double) buf[i] * buf[i];
+                            }
+                            rmsFrames += samples;
+                            if (rmsFrames >= captureRate) {
+                                double rms = Math.sqrt(rmsSum / Math.max(1, rmsFrames));
+                                logEvent("capture probe rms=" + String.format("%.1f", rms)
+                                        + " channels=" + session.channelCount);
+                                session.silenceChecked = true;
+                                if (rms < 20.0 && session.canFallback) {
+                                    session.needRetryMono = true;
+                                    silentDetected = true;
+                                }
+                            }
+                        }
+                        if (silentDetected) break;
                     } else if (n < 0) {
                         Log.e(TAG, "AudioRecord.read error=" + n);
                         logEvent("capture read error=" + n);
@@ -579,34 +612,135 @@ public final class RelayService {
                     rec.release();
                 } catch (Throwable ignored) {}
                 activeRecord = null;
-                logEvent("capture stop");
+                logEvent("capture stop channels=" + session.channelCount);
                 if (wav != null) {
                     try {
                         wav.close();
                     } catch (Throwable ignored) {}
                 }
             }
+            if (session.needRetryMono) {
+                logEvent("capture stereo silent, retry mono");
+                AudioRecord rec2 = openRecord(callSource, AudioFormat.CHANNEL_IN_MONO);
+                if (rec2 != null) {
+                    activeRecord = rec2;
+                    WavWriter wav2 = null;
+                    if (debugWav) {
+                        try {
+                            File wf2 = new File(dataDir, "call-" + System.currentTimeMillis() + "-mo.wav");
+                            wav2 = new WavWriter(wf2, captureRate, 1);
+                        } catch (Throwable t) {
+                            Log.e(TAG, "wav open failed", t);
+                        }
+                    }
+                    runMonoCapture(rec2, wav2);
+                    try {
+                        rec2.stop();
+                    } catch (Throwable ignored) {}
+                    try {
+                        rec2.release();
+                    } catch (Throwable ignored) {}
+                    activeRecord = null;
+                    if (wav2 != null) {
+                        try {
+                            wav2.close();
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
         }
     }
 
     @SuppressWarnings("deprecation")
-    private AudioRecord openRecord(int source) {
+    private CaptureSession openCapture(int source) {
+        if ("mono".equals(captureChannels)) {
+            AudioRecord rec = openRecord(source, AudioFormat.CHANNEL_IN_MONO);
+            return rec == null ? null : new CaptureSession(rec, 1, false, "mono");
+        }
+        if ("stereo".equals(captureChannels)) {
+            AudioRecord rec = openRecord(source, AudioFormat.CHANNEL_IN_STEREO);
+            return rec == null ? null : new CaptureSession(rec, 2, false, "stereo");
+        }
+        AudioRecord st = openRecord(source, AudioFormat.CHANNEL_IN_STEREO);
+        if (st != null) {
+            return new CaptureSession(st, 2, true, "auto-stereo");
+        }
+        AudioRecord mo = openRecord(source, AudioFormat.CHANNEL_IN_MONO);
+        if (mo != null) {
+            return new CaptureSession(mo, 1, false, "auto-mono-fallback");
+        }
+        return null;
+    }
+
+    private void runMonoCapture(AudioRecord rec, WavWriter wav) {
         try {
-            int min = AudioRecord.getMinBufferSize(captureRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            rec.startRecording();
+            int min = Math.max(1600, captureRate / 10);
+            short[] buf = new short[min];
+            while (running && isCallActive()) {
+                int n = rec.read(buf, 0, buf.length);
+                if (n > 0) {
+                    enqueueMono(buf, n);
+                    if (wav != null) wav.write(buf, n);
+                } else if (n < 0) {
+                    Log.e(TAG, "AudioRecord.read error=" + n);
+                    logEvent("capture read error=" + n);
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "capture error", t);
+        }
+    }
+
+    private static short[] deinterleaveAverage(short[] interleaved, int count) {
+        int frames = count / 2;
+        short[] mono = new short[frames];
+        for (int i = 0; i < frames; i++) {
+            mono[i] = (short) ((interleaved[i * 2] + interleaved[i * 2 + 1]) >> 1);
+        }
+        return mono;
+    }
+
+    private static String normalizeChannels(String v) {
+        String s = v == null ? "auto" : v.trim().toLowerCase();
+        return ("mono".equals(s) || "stereo".equals(s)) ? s : "auto";
+    }
+
+    private static final class CaptureSession {
+        final AudioRecord record;
+        final int channelCount;
+        final boolean canFallback;
+        boolean silenceChecked;
+        final String probeResult;
+        boolean needRetryMono;
+
+        CaptureSession(AudioRecord record, int channelCount, boolean canFallback, String probeResult) {
+            this.record = record;
+            this.channelCount = channelCount;
+            this.canFallback = canFallback;
+            this.probeResult = probeResult;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private AudioRecord openRecord(int source, int channelMask) {
+        try {
+            int min = AudioRecord.getMinBufferSize(captureRate, channelMask, AudioFormat.ENCODING_PCM_16BIT);
             if (min <= 0) min = captureRate * 2 / 5;
             int bufSize = Math.max(min, captureRate * 2 / 5);
-            AudioRecord rec = new AudioRecord(source, captureRate, AudioFormat.CHANNEL_IN_MONO,
+            AudioRecord rec = new AudioRecord(source, captureRate, channelMask,
                     AudioFormat.ENCODING_PCM_16BIT, bufSize);
             if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord init failed source=" + source + " rate=" + captureRate + " state=" + rec.getState());
-                logEvent("capture init failed source=" + source);
+                Log.e(TAG, "AudioRecord init failed source=" + source + " mask=" + channelMask + " rate=" + captureRate + " state=" + rec.getState());
+                logEvent("capture init failed source=" + source + " mask=" + channelMask);
                 rec.release();
                 return null;
             }
-            Log.i(TAG, "AudioRecord started source=" + source + " rate=" + captureRate);
+            Log.i(TAG, "AudioRecord started source=" + source + " mask=" + channelMask + " rate=" + captureRate);
             return rec;
         } catch (Throwable t) {
-            Log.e(TAG, "AudioRecord open failed source=" + source, t);
+            Log.e(TAG, "AudioRecord open failed source=" + source + " mask=" + channelMask, t);
             System.out.println("AudioRecord open failed: " + t);
             return null;
         }
@@ -732,12 +866,14 @@ public final class RelayService {
     private static final class WavWriter {
         private final RandomAccessFile raf;
         private final int rate;
+        private final int channels;
         private long dataLen;
 
-        WavWriter(File file, int sampleRate) throws Exception {
+        WavWriter(File file, int sampleRate, int channelCount) throws Exception {
             raf = new RandomAccessFile(file, "rw");
             raf.setLength(0);
             rate = sampleRate;
+            channels = channelCount < 1 ? 1 : channelCount;
             writeHeader(0);
         }
 
@@ -766,10 +902,10 @@ public final class RelayService {
             putAscii(h, 12, "fmt ");
             putInt(h, 16, 16);
             putShort(h, 20, (short) 1);
-            putShort(h, 22, (short) 1);
+            putShort(h, 22, (short) channels);
             putInt(h, 24, rate);
-            putInt(h, 28, rate * 2);
-            putShort(h, 32, (short) 2);
+            putInt(h, 28, rate * channels * 2);
+            putShort(h, 32, (short) (channels * 2));
             putShort(h, 34, (short) 16);
             putAscii(h, 36, "data");
             putInt(h, 40, (int) len);
