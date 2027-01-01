@@ -2,7 +2,7 @@
 schemaVersion: 1
 id: sfhook_zygisk
 name: 顺丰小哥录音中继
-summary: 顺丰小哥通话录音 Hook / 中继模块，支持 Zygisk，双模式可切换
+summary: 绕过小哥 App 机型与环境检查，实现通话真实号码、高清双向录音；Hook / 中继双模式可切换，支持 Zygisk
 description: README.md
 license: MIT
 homepage: https://github.com/ruieruigg/sfhook-zygisk
