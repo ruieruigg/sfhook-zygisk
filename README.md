@@ -1,4 +1,4 @@
-# 顺丰小哥录音Hook (sfhook_zygisk)
+# 顺丰小哥录音中继 (sfhook_zygisk)
 
 顺丰小哥 App（com.sgs.next）通话录音增强模块，基于 Zygisk，提供 Hook 与中继双模式。
 
@@ -63,4 +63,5 @@ lib/                 核心与 LSPlant 库
 
 ## 许可证
 
-本项目代码仅供学习交流。使用本项目产生的任何后果由使用者自行承担。
+本项目代码以 MIT 许可证发布，见 [LICENSE](LICENSE)。
+随项目分发的第三方组件（LSPlant、Zygisk Next、Hybrid Mount、xz-embedded）沿用各自上游许可证，见 [NOTICE](NOTICE)。

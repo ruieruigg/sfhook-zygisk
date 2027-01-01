@@ -1,5 +1,18 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/KernelSU-Modules/tools/main/schemas/module.schema.json
 schemaVersion: 1
 id: sfhook_zygisk
-name: 顺丰小哥录音Hook
+name: 顺丰小哥录音中继
 summary: 顺丰小哥通话录音 Hook / 中继模块，支持 Zygisk，双模式可切换
 description: README.md
+license: MIT
+homepage: https://github.com/ruieruigg/sfhook-zygisk
+support: https://github.com/ruieruigg/sfhook-zygisk/issues
+tags: [recording, zygisk, tools]
+icon: assets/icon.png
+authors:
+  - name: ruieruigg
+    url: https://github.com/ruieruigg
+compatibility:
+  architectures: [arm64-v8a]
+release:
+  assetPattern: "sfhook_zygisk-*.zip"

@@ -1,0 +1,11 @@
+Third-party components
+======================
+
+This project includes or bundles the following components. They remain under
+their respective upstream licenses; the MIT license in LICENSE covers only the
+original code of this project.
+
+- LSPlant (https://github.com/LSPosed/LSPlant) - Java method hooking
+- Zygisk Next (https://github.com/Dr-TSNG/ZygiskNext) - embedded installer
+- Hybrid Mount (KernelSU metamodule) - module file mounting
+- xz-embedded (https://github.com/tukaani-project/xz-embedded) - ART symbol decompression

@@ -1,1 +1,10 @@
 build/
+dist/
+webui.token
+webui.pid
+webui.log
+webui.url
+backup/
+sgsmon.pid
+callmon.pid
+*.tmp
